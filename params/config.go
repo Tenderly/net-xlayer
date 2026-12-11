@@ -515,6 +515,12 @@ type ChainConfig struct {
 	IsthmusTime  *uint64 `json:"isthmusTime,omitempty"`  // Isthmus switch time (nil = no fork, 0 = already on Optimism Isthmus)
 	JovianTime   *uint64 `json:"jovianTime,omitempty"`   // Jovian switch time (nil = no fork, 0 = already on Optimism Jovian)
 
+	// XLayerPQTime activates the XLayerConfig precompile and the ML-DSA-65 and
+	// SLH-DSA-SHA2-128s precompiles. xlayer-reth (>= v0.0.8) serves them on every
+	// spec from the moment the sequencer runs that release, so the activation
+	// is not part of the chain's own genesis config.
+	XLayerPQTime *uint64 `json:"xlayerPQTime,omitempty"`
+
 	InteropTime *uint64 `json:"interopTime,omitempty"` // Interop switch time (nil = no fork, 0 = already on optimism interop)
 
 	// TerminalTotalDifficulty is the amount of total difficulty reached by
@@ -1064,6 +1070,11 @@ func (c *ChainConfig) IsOptimismJovian(time uint64) bool {
 	return c.IsOptimism() && c.IsJovian(time)
 }
 
+// IsXLayerPQ returns whether time is at or past the X Layer post-quantum precompile activation.
+func (c *ChainConfig) IsXLayerPQ(time uint64) bool {
+	return isTimestampForked(c.XLayerPQTime, time)
+}
+
 // IsOptimismPreBedrock returns true iff this is an optimism node & bedrock is not yet active
 func (c *ChainConfig) IsOptimismPreBedrock(num *big.Int) bool {
 	return c.IsOptimism() && !c.IsBedrock(num)
@@ -1608,6 +1619,7 @@ type Rules struct {
 	IsOptimismCanyon, IsOptimismFjord                       bool
 	IsOptimismGranite, IsOptimismHolocene                   bool
 	IsOptimismIsthmus, IsOptimismJovian                     bool
+	IsXLayerPQ                                              bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1649,6 +1661,7 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsOptimismHolocene: isMerge && c.IsOptimismHolocene(timestamp),
 		IsOptimismIsthmus:  isMerge && c.IsOptimismIsthmus(timestamp),
 		IsOptimismJovian:   isMerge && c.IsOptimismJovian(timestamp),
+		IsXLayerPQ:         isMerge && c.IsXLayerPQ(timestamp),
 	}
 }
 
