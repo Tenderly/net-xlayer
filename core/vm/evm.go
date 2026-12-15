@@ -43,6 +43,9 @@ type (
 
 func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
 	p, ok := evm.precompiles[addr]
+	if ok && evm.xlayerConfig != nil && !evm.xlayerConfig.precompileEnabled(addr) {
+		p, ok = nil, false
+	}
 	if evm.Config.PrecompileOverrides != nil {
 		override := evm.Config.PrecompileOverrides(evm.chainRules, p, addr)
 		return override, override != nil
@@ -130,6 +133,10 @@ type EVM struct {
 	// precompiles holds the precompiled contracts for the current epoch
 	precompiles map[common.Address]PrecompiledContract
 
+	// xlayerConfig is the XLayerConfig view of this block, set from
+	// XLayerConfigV2Time on
+	xlayerConfig *xlayerBlockConfig
+
 	// jumpDests stores results of JUMPDEST analysis.
 	jumpDests JumpDestCache
 
@@ -156,6 +163,9 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 		hasher:    crypto.NewKeccakState(),
 	}
 	evm.precompiles = activePrecompiledContracts(evm.chainRules)
+	if evm.chainRules.IsXLayerConfigV2 {
+		evm.xlayerConfig = loadXLayerBlockConfig(statedb, chainConfig, blockCtx.BlockNumber, evm.chainRules)
+	}
 
 	switch {
 	case evm.chainRules.IsOsaka:
@@ -212,6 +222,33 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 // It is not thread-safe.
 func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
 	evm.precompiles = precompiles
+}
+
+// ActivePrecompiles returns the precompile addresses that a message executed
+// under rules warms. It is the package-level ActivePrecompiles without the
+// X Layer precompiles that this block's XLayerConfig turns off.
+func (evm *EVM) ActivePrecompiles(rules params.Rules) []common.Address {
+	addresses := ActivePrecompiles(rules)
+	if evm.xlayerConfig == nil {
+		return addresses
+	}
+	active := make([]common.Address, 0, len(addresses))
+	for _, address := range addresses {
+		if evm.xlayerConfig.precompileEnabled(address) {
+			active = append(active, address)
+		}
+	}
+	return active
+}
+
+// XLayerConfigErr returns the error that stops every message of this block,
+// or nil. It is set when the block's XLayerConfig records cannot be read or
+// turn on a feature this client does not execute.
+func (evm *EVM) XLayerConfigErr() error {
+	if evm.xlayerConfig == nil {
+		return nil
+	}
+	return evm.xlayerConfig.err
 }
 
 // SetJumpDestCache configures the analysis cache.
@@ -301,7 +338,7 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	evm.Context.Transfer(evm.StateDB, caller, addr, value)
 
 	if isPrecompile {
-		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm.readOnly, false), input, gas, evm.Config.Tracer)
+		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm, caller, evm.readOnly, false), input, gas, evm.Config.Tracer)
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
 		code := evm.resolveCode(addr)
@@ -366,7 +403,7 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
-		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm.readOnly, true), input, gas, evm.Config.Tracer)
+		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm, caller, evm.readOnly, true), input, gas, evm.Config.Tracer)
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
 		// The contract is a scoped environment for this execution context only.
@@ -410,7 +447,7 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
-		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm.readOnly, true), input, gas, evm.Config.Tracer)
+		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm, caller, evm.readOnly, true), input, gas, evm.Config.Tracer)
 	} else {
 		// Initialise a new contract and make initialise the delegate values
 		//
@@ -463,7 +500,7 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	evm.StateDB.AddBalance(addr, new(uint256.Int), tracing.BalanceChangeTouchAccount)
 
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
-		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, true, false), input, gas, evm.Config.Tracer)
+		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm, caller, true, false), input, gas, evm.Config.Tracer)
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
 		// The contract is a scoped environment for this execution context only.

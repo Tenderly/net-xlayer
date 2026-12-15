@@ -521,6 +521,13 @@ type ChainConfig struct {
 	// is not part of the chain's own genesis config.
 	XLayerPQTime *uint64 `json:"xlayerPQTime,omitempty"`
 
+	// XLayerConfigV2Time activates the second XLayerConfig format: a stateful
+	// precompile that stores up to two feature-flag records, each with its own
+	// effective L2 block, and the per-block selection of the ML-DSA-65 and
+	// SLH-DSA-SHA2-128s precompiles from those records. Like XLayerPQTime, it
+	// follows a node release rather than the chain's own genesis config.
+	XLayerConfigV2Time *uint64 `json:"xlayerConfigV2Time,omitempty"`
+
 	InteropTime *uint64 `json:"interopTime,omitempty"` // Interop switch time (nil = no fork, 0 = already on optimism interop)
 
 	// TerminalTotalDifficulty is the amount of total difficulty reached by
@@ -1075,6 +1082,11 @@ func (c *ChainConfig) IsXLayerPQ(time uint64) bool {
 	return isTimestampForked(c.XLayerPQTime, time)
 }
 
+// IsXLayerConfigV2 returns whether time is at or past the X Layer config v2 activation.
+func (c *ChainConfig) IsXLayerConfigV2(time uint64) bool {
+	return isTimestampForked(c.XLayerConfigV2Time, time)
+}
+
 // IsOptimismPreBedrock returns true iff this is an optimism node & bedrock is not yet active
 func (c *ChainConfig) IsOptimismPreBedrock(num *big.Int) bool {
 	return c.IsOptimism() && !c.IsBedrock(num)
@@ -1619,7 +1631,7 @@ type Rules struct {
 	IsOptimismCanyon, IsOptimismFjord                       bool
 	IsOptimismGranite, IsOptimismHolocene                   bool
 	IsOptimismIsthmus, IsOptimismJovian                     bool
-	IsXLayerPQ                                              bool
+	IsXLayerPQ, IsXLayerConfigV2                            bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1662,6 +1674,7 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsOptimismIsthmus:  isMerge && c.IsOptimismIsthmus(timestamp),
 		IsOptimismJovian:   isMerge && c.IsOptimismJovian(timestamp),
 		IsXLayerPQ:         isMerge && c.IsXLayerPQ(timestamp),
+		IsXLayerConfigV2:   isMerge && c.IsXLayerConfigV2(timestamp),
 	}
 }
 
