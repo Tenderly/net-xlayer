@@ -43,8 +43,8 @@ type (
 
 func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
 	p, ok := evm.precompiles[addr]
-	if ok && evm.xlayerConfig != nil && !evm.xlayerConfig.precompileEnabled(addr) {
-		p, ok = nil, false
+	if ok && evm.xlayerConfig != nil {
+		p, ok = evm.xlayerConfig.precompile(addr, p)
 	}
 	if evm.Config.PrecompileOverrides != nil {
 		override := evm.Config.PrecompileOverrides(evm.chainRules, p, addr)
@@ -242,8 +242,7 @@ func (evm *EVM) ActivePrecompiles(rules params.Rules) []common.Address {
 }
 
 // XLayerConfigErr returns the error that stops every message of this block,
-// or nil. It is set when the block's XLayerConfig records cannot be read or
-// turn on a feature this client does not execute.
+// or nil. It is set when the block's XLayerConfig records cannot be read.
 func (evm *EVM) XLayerConfigErr() error {
 	if evm.xlayerConfig == nil {
 		return nil
@@ -447,7 +446,7 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
-		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm, caller, evm.readOnly, true), input, gas, evm.Config.Tracer)
+		ret, gas, err = RunPrecompiledContract(xlayerConfigFor(p, evm, originCaller, evm.readOnly, true), input, gas, evm.Config.Tracer)
 	} else {
 		// Initialise a new contract and make initialise the delegate values
 		//

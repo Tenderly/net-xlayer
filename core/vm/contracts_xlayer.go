@@ -184,13 +184,17 @@ type xlayerConfig struct {
 // xlayerConfigFor binds the call context to the XLayerConfig precompile, which
 // rejects DELEGATECALL/CALLCODE and answers mutations differently in a static
 // context. The v2 precompile also gets the EVM and the caller, for its state
-// access and its caller check. Other precompiles are returned unchanged.
+// access and its caller check, and so does the policy ecrecover. caller is the
+// caller the precompile sees: for a DELEGATECALL, the caller of the delegating
+// frame. Other precompiles are returned unchanged.
 func xlayerConfigFor(p PrecompiledContract, evm *EVM, caller common.Address, static, indirect bool) PrecompiledContract {
-	switch p.(type) {
+	switch p := p.(type) {
 	case *xlayerConfig:
 		return &xlayerConfig{static: static, indirect: indirect}
 	case *xlayerConfigV2:
 		return &xlayerConfigV2{evm: evm, caller: caller, static: static, indirect: indirect}
+	case *xlayerPolicyEcrecover:
+		return &xlayerPolicyEcrecover{policy: p.policy, evm: evm, caller: caller}
 	}
 	return p
 }

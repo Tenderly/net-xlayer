@@ -28,10 +28,6 @@ var (
 	// ErrXLayerConfigUnreadable is returned for every message of a block whose
 	// stored XLayerConfig records cannot be decoded.
 	ErrXLayerConfigUnreadable = errors.New("xlayer config state read failed")
-
-	// ErrXLayerFeatureUnsupported is returned for every message of a block whose
-	// effective XLayerConfig turns on a feature this client does not execute.
-	ErrXLayerFeatureUnsupported = errors.New("xlayer config feature not supported")
 )
 
 // X Layer chain IDs.
@@ -460,6 +456,12 @@ type xlayerBlockConfig struct {
 	snapshot xlayerConfigRecord
 	// mlDSA and slhDSA tell whether the post-quantum precompiles are active.
 	mlDSA, slhDSA bool
+	// eoaSignPolicy and authorityGuardPolicy are the policy contracts of the
+	// EOA sign policy (bit 5) and the EIP-7702 authority guard (bit 6), or the
+	// zero address when the feature is off.
+	eoaSignPolicy, authorityGuardPolicy common.Address
+	// ecrecover replaces ecrecover when the ecrecover policy (bit 7) is on.
+	ecrecover *xlayerPolicyEcrecover
 	// err, when set, is returned for every message of the block.
 	err error
 }
@@ -479,9 +481,7 @@ type xlayerBlockConfig struct {
 //
 // The EOA sign policy (bit 5), the EIP-7702 authority guard (bit 6) and the
 // ecrecover policy (bit 7) take effect only with a non-zero policy contract
-// in their first value. This client does not execute them: a block whose
-// effective config sets one of them with a policy contract fails with
-// ErrXLayerFeatureUnsupported instead of being executed without the rule.
+// in their first value (see contracts_xlayer_policy.go).
 func loadXLayerBlockConfig(statedb StateDB, chainConfig *params.ChainConfig, blockNumber *big.Int, rules params.Rules) *xlayerBlockConfig {
 	config := new(xlayerBlockConfig)
 	chainID := xlayerChainID(chainConfig)
@@ -501,11 +501,10 @@ func loadXLayerBlockConfig(statedb StateDB, chainConfig *params.ChainConfig, blo
 	config.snapshot = snapshot
 	config.mlDSA = xlayerBit(&snapshot.flags, xlayerFeatureMLDSA) && (explicit || rules.IsXLayerPQ)
 	config.slhDSA = xlayerBit(&snapshot.flags, xlayerFeatureSLHDSA) && (explicit || rules.IsXLayerPQ)
-	for _, bit := range []uint64{xlayerFeatureEOASignPolicy, xlayerFeatureEIP7702AuthorityGuard, xlayerFeatureEcrecoverPolicy} {
-		if policy := snapshot.policyAddress(bit); policy != (common.Address{}) {
-			config.err = fmt.Errorf("%w at block %v: feature bit %d with policy contract %v", ErrXLayerFeatureUnsupported, blockNumber, bit, policy)
-			break
-		}
+	config.eoaSignPolicy = snapshot.policyAddress(xlayerFeatureEOASignPolicy)
+	config.authorityGuardPolicy = snapshot.policyAddress(xlayerFeatureEIP7702AuthorityGuard)
+	if policy := snapshot.policyAddress(xlayerFeatureEcrecoverPolicy); policy != (common.Address{}) {
+		config.ecrecover = &xlayerPolicyEcrecover{policy: policy}
 	}
 	return config
 }
@@ -520,6 +519,20 @@ func (c *xlayerBlockConfig) precompileEnabled(addr common.Address) bool {
 		return c.slhDSA
 	}
 	return true
+}
+
+// precompile returns the precompile that runs at addr in this block, given p,
+// the one of the precompile set: none when the config turns it off, and the
+// policy ecrecover in place of ecrecover when the ecrecover policy is on. The
+// policy follows ecrecover when a state override moves it to another address.
+func (c *xlayerBlockConfig) precompile(addr common.Address, p PrecompiledContract) (PrecompiledContract, bool) {
+	if !c.precompileEnabled(addr) {
+		return nil, false
+	}
+	if _, stock := p.(*ecrecover); stock && c.ecrecover != nil {
+		return c.ecrecover, true
+	}
+	return p, true
 }
 
 func xlayerBlockNumber(number *big.Int) *uint256.Int {

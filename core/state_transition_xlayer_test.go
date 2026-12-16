@@ -1,6 +1,8 @@
 package core
 
 import (
+	"bytes"
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"math/big"
@@ -109,7 +111,7 @@ func TestXLayerConfigV2Messages(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported_feature_stops_every_message", func(t *testing.T) {
+	t.Run("policy_features_do_not_stop_messages", func(t *testing.T) {
 		for _, deposit := range []bool{false, true} {
 			// Config enabled and the ecrecover policy with policy contract 0x55..55.
 			statedb := newState(t, common.HexToHash("0x81"))
@@ -117,8 +119,8 @@ func TestXLayerConfigV2Messages(t *testing.T) {
 			for i, word := range []string{"0x20", "0x01", "0x20", "0x07", "0x40", "0x01", "0x5555555555555555555555555555555555555555"} {
 				statedb.SetState(vm.XLayerConfigAddress, xlayerConfigSlot("xlayer.config.v2.new.configs", uint64(i)), common.HexToHash(word))
 			}
-			if _, err := apply(statedb, deposit); !errors.Is(err, vm.ErrXLayerFeatureUnsupported) {
-				t.Errorf("deposit=%v: got %v", deposit, err)
+			if result, err := apply(statedb, deposit); err != nil || result.Failed() {
+				t.Errorf("deposit=%v: got %v %v", deposit, result, err)
 			}
 		}
 	})
@@ -310,4 +312,381 @@ func TestXLayerConfigV2SetConfigDeposit(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The EOA policy tests follow okx/optimism rust/alloy-op-evm/src/xlayer_eoa_policy_tests.rs.
+// The policy contract and its storage layout are those of the X Layer testnet record.
+var (
+	xlayerTestPolicy        = common.HexToAddress("0x97cfa1f04861fec1d3093caae908261fbe4e61ae")
+	xlayerTestEnabledSlot   = common.HexToHash("0xbbd2bb1ae25990e553c061dfce2f6dfe75631151a9cc73564ed5dc376e51ab2b")
+	xlayerTestDisabledSlot  = common.HexToHash("0x4cddc5d73c4f329acdcdb5e7ffc23a678b9d3cf0acbabfb935156bf9d8dd9b06")
+	xlayerTestPolicyOne     = common.HexToHash("0x01")
+	xlayerTestPolicyValue   = common.BytesToHash(xlayerTestPolicy.Bytes())
+	xlayerTestEcrecoverData = common.FromHex("0x" +
+		"0000000000000000000000000000000000000000000000000000000000000001" +
+		"000000000000000000000000000000000000000000000000000000000000001b" +
+		"a3eb8a3051b84c92c81278bac5dc78fd5e2ac6a81052422e66857cce4f8db5ed" +
+		"1fb707adf6fffd4da49a83cd6b99708ef135fda19abb51a38afc6c8aa7d03216")
+	// xlayerTestEcrecoverSigner is the signer that xlayerTestEcrecoverData recovers.
+	xlayerTestEcrecoverSigner = common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
+)
+
+// xlayerTestDisabledKey returns keccak256(abi.encode(account, EOA_SIGN_DISABLED_SLOT)).
+func xlayerTestDisabledKey(account common.Address) common.Hash {
+	return crypto.Keccak256Hash(common.LeftPadBytes(account.Bytes(), 32), xlayerTestDisabledSlot.Bytes())
+}
+
+// xlayerTestFeature is one FeatureConfig of a seeded record.
+type xlayerTestFeature struct {
+	id     uint64
+	values []common.Hash
+}
+
+// xlayerSeedRecord stores flags and features as the newConfig record,
+// effective from block 1.
+func xlayerSeedRecord(statedb *state.StateDB, flags uint64, features ...xlayerTestFeature) {
+	var words []uint64
+	if len(features) > 0 {
+		// abi.encode(FeatureConfig[]): the array offset, the length, the
+		// element offsets, then each element (id, values offset, values).
+		words = append(words, 0x20, uint64(len(features)))
+		offset := uint64(32 * len(features))
+		for _, feature := range features {
+			words = append(words, offset)
+			offset += uint64(32 * (3 + len(feature.values)))
+		}
+	}
+	seed := func(i int, word common.Hash) {
+		statedb.SetState(vm.XLayerConfigAddress, xlayerConfigSlot("xlayer.config.v2.new.configs", uint64(i)), word)
+	}
+	for i, word := range words {
+		seed(i, common.BigToHash(new(big.Int).SetUint64(word)))
+	}
+	count := len(words)
+	for _, feature := range features {
+		for _, word := range []uint64{feature.id, 0x40, uint64(len(feature.values))} {
+			seed(count, common.BigToHash(new(big.Int).SetUint64(word)))
+			count++
+		}
+		for _, value := range feature.values {
+			seed(count, value)
+			count++
+		}
+	}
+	statedb.SetState(vm.XLayerConfigAddress, xlayerConfigSlot("xlayer.config.v2.new", 0), common.BigToHash(new(big.Int).SetUint64(flags)))
+	statedb.SetState(vm.XLayerConfigAddress, xlayerConfigSlot("xlayer.config.v2.new", 1), common.HexToHash("0x01"))
+	statedb.SetState(vm.XLayerConfigAddress, xlayerConfigSlot("xlayer.config.v2.new", 2), common.BigToHash(big.NewInt(int64(count))))
+}
+
+// xlayerPolicyTestState returns a state with a funded sender, the record and
+// the policy contract storage.
+func xlayerPolicyTestState(t *testing.T, sender common.Address, flags uint64, features []xlayerTestFeature, storage map[common.Hash]common.Hash) *state.StateDB {
+	t.Helper()
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("statedb: %v", err)
+	}
+	statedb.SetBalance(sender, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+	xlayerSeedRecord(statedb, flags, features...)
+	for slot, value := range storage {
+		statedb.SetState(xlayerTestPolicy, slot, value)
+	}
+	return statedb
+}
+
+func xlayerApplyMessage(t *testing.T, statedb *state.StateDB, msg *Message) (*ExecutionResult, error) {
+	t.Helper()
+	evm := vm.NewEVM(xlayerTestBlockContext(100), statedb, xlayerTestnetV2Config(), vm.Config{})
+	if err := evm.XLayerConfigErr(); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	return ApplyMessage(evm, msg, new(GasPool).AddGas(30_000_000))
+}
+
+func xlayerTestMessage(from, to common.Address, data []byte) *Message {
+	return &Message{
+		From:      from,
+		To:        &to,
+		Value:     new(big.Int),
+		GasLimit:  500_000,
+		GasPrice:  new(big.Int),
+		GasFeeCap: new(big.Int),
+		GasTipCap: new(big.Int),
+		Data:      data,
+	}
+}
+
+// AI-DEV-TEST: written by an agent, not reviewed by a human.
+func TestXLayerEOASignPolicy(t *testing.T) {
+	var (
+		sender    = common.HexToAddress("0x1000000000000000000000000000000000000001")
+		caller    = common.HexToAddress("0x3000000000000000000000000000000000000003")
+		senderKey = xlayerTestDisabledKey(sender)
+		bit5      = []xlayerTestFeature{{id: 5, values: []common.Hash{xlayerTestPolicyValue}}}
+	)
+	// caller CALLs the policy contract, which SLOADs the global switch and the
+	// sender's switch.
+	callerCode := append(common.FromHex("0x60006000600060006000"+"73"), xlayerTestPolicy.Bytes()...)
+	callerCode = append(callerCode, common.FromHex("0x5af15000")...)
+	policyCode := append(append([]byte{0x7f}, xlayerTestEnabledSlot.Bytes()...), 0x54, 0x50, 0x7f)
+	policyCode = append(append(policyCode, senderKey.Bytes()...), 0x54, 0x50, 0x00)
+	newState := func(t *testing.T, flags uint64, storage map[common.Hash]common.Hash) *state.StateDB {
+		statedb := xlayerPolicyTestState(t, sender, flags, bit5, storage)
+		statedb.SetCode(caller, callerCode, tracing.CodeChangeUnspecified)
+		statedb.SetCode(xlayerTestPolicy, policyCode, tracing.CodeChangeUnspecified)
+		return statedb
+	}
+
+	t.Run("policy_reads_stay_warm_for_the_transaction", func(t *testing.T) {
+		const (
+			coldCall  = params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
+			coldSload = params.ColdSloadCostEIP2929 - params.WarmStorageReadCostEIP2929
+		)
+		run := func(t *testing.T, flags uint64, enabled common.Hash) uint64 {
+			t.Helper()
+			statedb := newState(t, flags, map[common.Hash]common.Hash{xlayerTestEnabledSlot: enabled})
+			result, err := xlayerApplyMessage(t, statedb, xlayerTestMessage(sender, caller, nil))
+			if err != nil || result.Failed() {
+				t.Fatalf("flags %#x: got %v %v", flags, result, err)
+			}
+			return result.UsedGas
+		}
+		// With bit 5 clear nothing is read, so the CALL and both SLOADs are cold.
+		cold := run(t, 0x01, xlayerTestPolicyOne)
+		for _, tt := range []struct {
+			name    string
+			enabled common.Hash
+			saved   uint64
+		}{
+			{"switch_on", xlayerTestPolicyOne, coldCall + 2*coldSload},
+			{"switch_off", common.Hash{}, coldCall + coldSload},
+			{"switch_two_is_off", common.HexToHash("0x02"), coldCall + coldSload},
+		} {
+			if got := run(t, 0x21, tt.enabled); cold-got != tt.saved {
+				t.Errorf("%s: gas used %d, want %d", tt.name, got, cold-tt.saved)
+			}
+		}
+	})
+
+	t.Run("disabled_sender_is_rejected_before_nonce_and_balance", func(t *testing.T) {
+		storage := map[common.Hash]common.Hash{xlayerTestEnabledSlot: xlayerTestPolicyOne, senderKey: xlayerTestPolicyOne}
+		for _, tt := range []struct {
+			name string
+			edit func(*Message)
+		}{
+			{"valid", func(*Message) {}},
+			{"nonce_too_high", func(m *Message) { m.Nonce = 5 }},
+			{"no_funds_for_gas", func(m *Message) { m.GasPrice, m.GasFeeCap = big.NewInt(1e18), big.NewInt(1e18) }},
+			{"gasless", func(m *Message) { m.IsGaslessTx = true }},
+			{"checks_skipped", func(m *Message) { m.SkipNonceChecks, m.SkipTransactionChecks = true, true }},
+		} {
+			statedb := newState(t, 0x21, storage)
+			msg := xlayerTestMessage(sender, caller, nil)
+			tt.edit(msg)
+			gp := new(GasPool).AddGas(30_000_000)
+			evm := vm.NewEVM(xlayerTestBlockContext(100), statedb, xlayerTestnetV2Config(), vm.Config{})
+			if _, err := ApplyMessage(evm, msg, gp); !errors.Is(err, vm.ErrXLayerEOASignDisabled) {
+				t.Errorf("%s: got %v", tt.name, err)
+			}
+			if statedb.GetNonce(sender) != 0 || !statedb.GetBalance(sender).Eq(uint256.NewInt(1e18)) || gp.Gas() != 30_000_000 {
+				t.Errorf("%s: state or gas pool changed", tt.name)
+			}
+		}
+	})
+
+	t.Run("switch_must_be_one", func(t *testing.T) {
+		storage := map[common.Hash]common.Hash{xlayerTestEnabledSlot: common.HexToHash("0x02"), senderKey: xlayerTestPolicyOne}
+		if result, err := xlayerApplyMessage(t, newState(t, 0x21, storage), xlayerTestMessage(sender, caller, nil)); err != nil || result.Failed() {
+			t.Errorf("global switch 2: got %v %v", result, err)
+		}
+		storage = map[common.Hash]common.Hash{xlayerTestEnabledSlot: xlayerTestPolicyOne, senderKey: common.HexToHash("0x02")}
+		if result, err := xlayerApplyMessage(t, newState(t, 0x21, storage), xlayerTestMessage(sender, caller, nil)); err != nil || result.Failed() {
+			t.Errorf("sender switch 2: got %v %v", result, err)
+		}
+	})
+
+	t.Run("deposit_is_not_checked", func(t *testing.T) {
+		storage := map[common.Hash]common.Hash{xlayerTestEnabledSlot: xlayerTestPolicyOne, senderKey: xlayerTestPolicyOne}
+		statedb := newState(t, 0x21, storage)
+		msg := xlayerTestMessage(sender, common.HexToAddress("0x4000000000000000000000000000000000000004"), nil)
+		msg.IsDepositTx, msg.Mint, msg.SkipNonceChecks = true, big.NewInt(1), true
+		if result, err := xlayerApplyMessage(t, statedb, msg); err != nil || result.Failed() {
+			t.Fatalf("got %v %v", result, err)
+		}
+		if statedb.AddressInAccessList(xlayerTestPolicy) {
+			t.Error("deposit read the policy contract")
+		}
+	})
+}
+
+// AI-DEV-TEST: written by an agent, not reviewed by a human.
+func TestXLayerEIP7702AuthorityGuard(t *testing.T) {
+	var (
+		sender   = common.HexToAddress("0x1000000000000000000000000000000000000001")
+		target   = common.HexToAddress("0x2000000000000000000000000000000000000002")
+		delegate = common.HexToAddress("0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1")
+		chainID  = uint256.MustFromBig(xlayerTestnetV2Config().ChainID)
+		keys     = make(map[string]*ecdsa.PrivateKey)
+		bit6     = []xlayerTestFeature{{id: 6, values: []common.Hash{xlayerTestPolicyValue}}}
+	)
+	for i, name := range []string{"clean", "clean2", "disabled"} {
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 1)}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[name] = key
+	}
+	address := func(name string) common.Address { return crypto.PubkeyToAddress(keys[name].PublicKey) }
+	sign := func(t *testing.T, name string, chain *uint256.Int) types.SetCodeAuthorization {
+		t.Helper()
+		auth, err := types.SignSetCode(keys[name], types.SetCodeAuthorization{ChainID: *chain, Address: delegate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return auth
+	}
+	// Both the sender and one authority are disabled. Only bit 6 is set, so
+	// the sender is not checked.
+	storage := map[common.Hash]common.Hash{
+		xlayerTestEnabledSlot:                      xlayerTestPolicyOne,
+		xlayerTestDisabledKey(address("disabled")): xlayerTestPolicyOne,
+		xlayerTestDisabledKey(sender):              xlayerTestPolicyOne,
+	}
+	apply := func(t *testing.T, features []xlayerTestFeature, storage map[common.Hash]common.Hash, auths ...types.SetCodeAuthorization) (*state.StateDB, *ExecutionResult, error) {
+		t.Helper()
+		statedb := xlayerPolicyTestState(t, sender, 0x41, features, storage)
+		msg := xlayerTestMessage(sender, target, nil)
+		msg.SetCodeAuthorizations = auths
+		result, err := xlayerApplyMessage(t, statedb, msg)
+		return statedb, result, err
+	}
+	delegated := func(statedb *state.StateDB, name string) bool {
+		got, ok := types.ParseDelegation(statedb.GetCode(address(name)))
+		return ok && got == delegate
+	}
+
+	t.Run("disabled_authority_rejects_the_message_in_any_position", func(t *testing.T) {
+		for _, names := range [][]string{{"disabled"}, {"clean", "disabled"}, {"clean", "clean2", "disabled"}} {
+			var auths []types.SetCodeAuthorization
+			for _, name := range names {
+				auths = append(auths, sign(t, name, chainID))
+			}
+			statedb, _, err := apply(t, bit6, storage, auths...)
+			if !errors.Is(err, vm.ErrXLayerAuthoritySignDisabled) {
+				t.Errorf("%v: got %v", names, err)
+			}
+			for _, name := range names {
+				if delegated(statedb, name) {
+					t.Errorf("%v: %s delegated", names, name)
+				}
+			}
+		}
+	})
+
+	t.Run("authorization_that_would_be_skipped_is_still_checked", func(t *testing.T) {
+		wrongChain := sign(t, "disabled", uint256.NewInt(999))
+		wrongNonce := wrongChain
+		wrongNonce.ChainID, wrongNonce.Nonce = *chainID, 7
+		wrongNonce, _ = types.SignSetCode(keys["disabled"], wrongNonce)
+		for _, auth := range []types.SetCodeAuthorization{wrongChain, wrongNonce} {
+			if _, _, err := apply(t, bit6, storage, sign(t, "clean", chainID), auth); !errors.Is(err, vm.ErrXLayerAuthoritySignDisabled) {
+				t.Errorf("chain %v nonce %d: got %v", &auth.ChainID, auth.Nonce, err)
+			}
+		}
+	})
+
+	t.Run("clean_authorities_are_applied_and_reads_stay_warm", func(t *testing.T) {
+		statedb, result, err := apply(t, bit6, storage, sign(t, "clean", chainID), sign(t, "clean2", chainID))
+		if err != nil || result.Failed() {
+			t.Fatalf("got %v %v", result, err)
+		}
+		for _, name := range []string{"clean", "clean2"} {
+			if !delegated(statedb, name) {
+				t.Errorf("%s not delegated", name)
+			}
+			if _, warm := statedb.SlotInAccessList(xlayerTestPolicy, xlayerTestDisabledKey(address(name))); !warm {
+				t.Errorf("%s slot not warm", name)
+			}
+		}
+		if _, warm := statedb.SlotInAccessList(xlayerTestPolicy, xlayerTestEnabledSlot); !warm {
+			t.Error("global switch not warm")
+		}
+		// The sender was not checked: bit 5 is clear.
+		if _, warm := statedb.SlotInAccessList(xlayerTestPolicy, xlayerTestDisabledKey(sender)); warm {
+			t.Error("sender slot read")
+		}
+	})
+
+	t.Run("guard_off_applies_a_disabled_authority", func(t *testing.T) {
+		switchOff := map[common.Hash]common.Hash{xlayerTestDisabledKey(address("disabled")): xlayerTestPolicyOne}
+		for _, tt := range []struct {
+			name     string
+			features []xlayerTestFeature
+			storage  map[common.Hash]common.Hash
+			warm     bool
+		}{
+			{"no_policy_value", []xlayerTestFeature{{id: 6}}, storage, false},
+			{"zero_policy_address", []xlayerTestFeature{{id: 6, values: []common.Hash{{0xff}}}}, storage, false},
+			{"global_switch_off", bit6, switchOff, true},
+		} {
+			statedb, result, err := apply(t, tt.features, tt.storage, sign(t, "disabled", chainID))
+			if err != nil || result.Failed() || !delegated(statedb, "disabled") {
+				t.Errorf("%s: got %v %v", tt.name, result, err)
+			}
+			if statedb.AddressInAccessList(xlayerTestPolicy) != tt.warm {
+				t.Errorf("%s: policy contract warm %v, want %v", tt.name, !tt.warm, tt.warm)
+			}
+		}
+	})
+
+	t.Run("unrecoverable_authorization_is_not_checked", func(t *testing.T) {
+		invalid := sign(t, "disabled", chainID)
+		invalid.S.Clear()
+		statedb, result, err := apply(t, bit6, storage, invalid)
+		if err != nil || result.Failed() {
+			t.Fatalf("got %v %v", result, err)
+		}
+		if statedb.AddressInAccessList(xlayerTestPolicy) {
+			t.Error("policy contract read")
+		}
+	})
+}
+
+// AI-DEV-TEST: written by an agent, not reviewed by a human.
+func TestXLayerEcrecoverPolicyMessage(t *testing.T) {
+	var (
+		sender    = common.HexToAddress("0x1000000000000000000000000000000000000001")
+		ecrecover = common.BytesToAddress([]byte{0x01})
+		policy    = []common.Hash{xlayerTestPolicyValue}
+		// The X Layer testnet record: every feature bit, and the same policy
+		// contract for bits 5, 6 and 7.
+		testnet = []xlayerTestFeature{{id: 5, values: policy}, {id: 6, values: policy}, {id: 7, values: policy}}
+	)
+	intrinsic, err := IntrinsicGas(xlayerTestEcrecoverData, nil, nil, false, true, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(t *testing.T, enabled common.Hash) *ExecutionResult {
+		t.Helper()
+		statedb := xlayerPolicyTestState(t, sender, 0xff, testnet, map[common.Hash]common.Hash{
+			xlayerTestEnabledSlot:                            enabled,
+			xlayerTestDisabledKey(xlayerTestEcrecoverSigner): xlayerTestPolicyOne,
+		})
+		result, err := xlayerApplyMessage(t, statedb, xlayerTestMessage(sender, ecrecover, xlayerTestEcrecoverData))
+		if err != nil {
+			t.Fatalf("switch %v: %v", enabled, err)
+		}
+		return result
+	}
+	// Policy switch off: the stock result.
+	stock := run(t, common.Hash{})
+	if stock.Failed() || !bytes.Equal(stock.ReturnData, common.LeftPadBytes(xlayerTestEcrecoverSigner.Bytes(), 32)) || stock.UsedGas != intrinsic+params.EcrecoverGas {
+		t.Errorf("switch off: got %+v", stock)
+	}
+	// Policy switch on and signer disabled: the message reverts with empty
+	// output and pays the same gas.
+	blocked := run(t, xlayerTestPolicyOne)
+	if !errors.Is(blocked.Err, vm.ErrExecutionReverted) || len(blocked.ReturnData) != 0 || blocked.UsedGas != stock.UsedGas {
+		t.Errorf("switch on: got %+v", blocked)
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"strings"
 	"testing"
@@ -577,9 +578,10 @@ func TestXLayerConfigV2BlockConfig(t *testing.T) {
 		if enabled, values := current.snapshot.featureEnabled(xlayerFeatureEOASignPolicy); enabled || values != nil {
 			t.Errorf("block 110: EOA sign policy got %v %v", enabled, values)
 		}
-		// The ecrecover policy is not executed by this client.
-		if !errors.Is(current.err, ErrXLayerFeatureUnsupported) {
-			t.Errorf("block 110: got error %v", current.err)
+		// Only the ecrecover policy is on.
+		if current.err != nil || current.ecrecover == nil || current.ecrecover.policy != common.BytesToAddress(policy[12:]) ||
+			current.eoaSignPolicy != (common.Address{}) || current.authorityGuardPolicy != (common.Address{}) {
+			t.Errorf("block 110: got %+v", current)
 		}
 	})
 
@@ -622,42 +624,45 @@ func TestXLayerConfigV2BlockConfig(t *testing.T) {
 	})
 
 	t.Run("policy_features_need_a_policy_contract", func(t *testing.T) {
-		policy := common.BytesToHash(common.HexToAddress("0x5555555555555555555555555555555555555555").Bytes())
+		address := common.HexToAddress("0x5555555555555555555555555555555555555555")
+		policy := common.BytesToHash(address.Bytes())
 		// Only the low 20 bytes name the contract, so this value is the zero address.
 		var highBytesOnly common.Hash
 		highBytesOnly[0] = 0xff
+		policies := func(config *xlayerBlockConfig) [3]common.Address {
+			var ecrecover common.Address
+			if config.ecrecover != nil {
+				ecrecover = config.ecrecover.policy
+			}
+			return [3]common.Address{config.eoaSignPolicy, config.authorityGuardPolicy, ecrecover}
+		}
 		for _, tt := range []struct {
-			name    string
-			bit     uint64
-			values  []common.Hash
-			wantErr bool
+			name   string
+			flags  uint64
+			bit    uint64
+			values []common.Hash
+			want   [3]common.Address
 		}{
-			{"eoa_sign_policy", xlayerFeatureEOASignPolicy, []common.Hash{policy}, true},
-			{"eip7702_authority_guard", xlayerFeatureEIP7702AuthorityGuard, []common.Hash{policy}, true},
-			{"ecrecover_policy", xlayerFeatureEcrecoverPolicy, []common.Hash{policy}, true},
-			{"no_values", xlayerFeatureEOASignPolicy, nil, false},
-			{"zero_address", xlayerFeatureEcrecoverPolicy, []common.Hash{highBytesOnly}, false},
+			{"eoa_sign_policy", xlayerTestFlags(0, 5), xlayerFeatureEOASignPolicy, []common.Hash{policy}, [3]common.Address{address}},
+			{"eip7702_authority_guard", xlayerTestFlags(0, 6), xlayerFeatureEIP7702AuthorityGuard, []common.Hash{policy}, [3]common.Address{1: address}},
+			{"ecrecover_policy", xlayerTestFlags(0, 7), xlayerFeatureEcrecoverPolicy, []common.Hash{policy}, [3]common.Address{2: address}},
+			{"no_values", xlayerTestFlags(0, 5), xlayerFeatureEOASignPolicy, nil, [3]common.Address{}},
+			{"zero_address", xlayerTestFlags(0, 7), xlayerFeatureEcrecoverPolicy, []common.Hash{highBytesOnly}, [3]common.Address{}},
+			{"bit_clear", xlayerTestFlags(0), xlayerFeatureEOASignPolicy, []common.Hash{policy}, [3]common.Address{}},
 		} {
 			statedb := newXLayerTestState(t)
 			xlayerSeedRecord(statedb, &xlayerNewConfigSlots, xlayerTestRecord{
-				flags:          xlayerTestFlags(0, tt.bit),
+				flags:          tt.flags,
 				configs:        []xlayerFeatureConfig{{id: tt.bit, values: tt.values}},
 				effectiveBlock: 1,
 			})
 			evm := newXLayerTestEVM(statedb, xlayerV2ChainConfig(xlayerTestnetChainID, &zero), 1)
-			if err := evm.XLayerConfigErr(); errors.Is(err, ErrXLayerFeatureUnsupported) != tt.wantErr {
-				t.Errorf("%s: got error %v, want error %v", tt.name, err, tt.wantErr)
+			if err := evm.XLayerConfigErr(); err != nil {
+				t.Errorf("%s: got error %v", tt.name, err)
 			}
-		}
-		// The same record with its bit clear is not in effect.
-		statedb := newXLayerTestState(t)
-		xlayerSeedRecord(statedb, &xlayerNewConfigSlots, xlayerTestRecord{
-			flags:          xlayerTestFlags(0),
-			configs:        []xlayerFeatureConfig{{id: xlayerFeatureEOASignPolicy, values: []common.Hash{policy}}},
-			effectiveBlock: 1,
-		})
-		if err := newXLayerTestEVM(statedb, xlayerV2ChainConfig(xlayerTestnetChainID, &zero), 1).XLayerConfigErr(); err != nil {
-			t.Errorf("bit clear: got error %v", err)
+			if got := policies(evm.xlayerConfig); got != tt.want {
+				t.Errorf("%s: got policies %v, want %v", tt.name, got, tt.want)
+			}
 		}
 	})
 }
@@ -786,9 +791,9 @@ func TestXLayerConfigV2Precompile(t *testing.T) {
 		evm := newXLayerTestEVM(statedb, devnet, 110)
 		output, err := staticCall(evm, getConfig)
 		xlayerExpectOutput(t, output, err, xlayerRecordOutput(t, "getConfig", xlayerTestRecord{flags: flags, configs: configs, effectiveBlock: 110}))
-		// Bits 5 to 7 carry policy contracts, which this client does not execute.
-		if !errors.Is(evm.XLayerConfigErr(), ErrXLayerFeatureUnsupported) {
-			t.Errorf("got error %v", evm.XLayerConfigErr())
+		// Bits 5 to 7 carry policy contracts, which run in this block.
+		if err := evm.XLayerConfigErr(); err != nil {
+			t.Errorf("got error %v", err)
 		}
 	})
 
@@ -1111,4 +1116,199 @@ func TestXLayerConfigV2PQSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The EOA policy vectors follow okx/optimism rust/op-revm/src/xlayer_eoa_policy.rs
+// and rust/alloy-op-evm/src/xlayer_eoa_policy_tests.rs.
+var (
+	// xlayerTestEcrecoverInput is ecrecover input that recovers xlayerTestSigner.
+	xlayerTestEcrecoverInput = common.FromHex("0x" +
+		"0000000000000000000000000000000000000000000000000000000000000001" +
+		"000000000000000000000000000000000000000000000000000000000000001b" +
+		"a3eb8a3051b84c92c81278bac5dc78fd5e2ac6a81052422e66857cce4f8db5ed" +
+		"1fb707adf6fffd4da49a83cd6b99708ef135fda19abb51a38afc6c8aa7d03216")
+	xlayerTestSigner = common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
+	// xlayerTestPolicy is the policy contract of the X Layer testnet record.
+	xlayerTestPolicy       = common.HexToAddress("0x97cfa1f04861fec1d3093caae908261fbe4e61ae")
+	xlayerEcrecoverAddress = common.BytesToAddress([]byte{0x01})
+)
+
+// AI-DEV-TEST: written by an agent, not reviewed by a human.
+func TestXLayerPolicyKeys(t *testing.T) {
+	if got, want := xlayerEOASignDisabledKey(xlayerTestSigner), common.HexToHash("0x02850c7d634388c98f40e35ca895220db19039290481b23c4787c81fff5e70d0"); got != want {
+		t.Errorf("EOA sign disabled key: got %v, want %v", got, want)
+	}
+	if got, want := xlayerEcrecoverTxKey(xlayerTestSigner), common.HexToHash("0xa1fbf6952eac2b862f19b6e84882482dc7f3235425934ac0907de2a2b26ff0cc"); got != want {
+		t.Errorf("ecrecover tx key: got %v, want %v", got, want)
+	}
+}
+
+// AI-DEV-TEST: written by an agent, not reviewed by a human.
+func TestXLayerEcrecoverPolicy(t *testing.T) {
+	const gas = 10_000
+	var (
+		zero      = uint64(0)
+		config    = xlayerV2ChainConfig(xlayerTestnetChainID, &zero)
+		caller    = common.BytesToAddress([]byte("verifier"))
+		other     = common.BytesToAddress([]byte("other verifier"))
+		signerKey = xlayerEOASignDisabledKey(xlayerTestSigner)
+		recovered = common.LeftPadBytes(xlayerTestSigner.Bytes(), 32)
+		one       = common.HexToHash("0x01")
+		policy    = []common.Hash{common.BytesToHash(xlayerTestPolicy.Bytes())}
+	)
+	// newEVM seeds an effective record whose bits are the IDs of configs, and
+	// the storage of the policy contract.
+	newEVM := func(t *testing.T, configs []xlayerFeatureConfig, storage map[common.Hash]common.Hash) (*state.StateDB, *EVM) {
+		statedb := newXLayerTestState(t)
+		flags := xlayerTestFlags(0)
+		for _, c := range configs {
+			flags |= xlayerTestFlags(c.id)
+		}
+		xlayerSeedRecord(statedb, &xlayerNewConfigSlots, xlayerTestRecord{flags: flags, configs: configs, effectiveBlock: 1})
+		for slot, value := range storage {
+			statedb.SetState(xlayerTestPolicy, slot, value)
+		}
+		evm := newXLayerTestEVM(statedb, config, 1)
+		if err := evm.XLayerConfigErr(); err != nil {
+			t.Fatalf("config: %v", err)
+		}
+		return statedb, evm
+	}
+	bit7 := []xlayerFeatureConfig{{id: xlayerFeatureEcrecoverPolicy, values: policy}}
+	// result is the outcome of one call to ecrecover.
+	type result struct {
+		output []byte
+		used   uint64
+		err    error
+	}
+	call := func(evm *EVM, input []byte, gas uint64) result {
+		output, remaining, err := evm.Call(caller, xlayerEcrecoverAddress, input, gas, new(uint256.Int))
+		return result{output, gas - remaining, err}
+	}
+	expectRecovered := func(t *testing.T, r result) {
+		t.Helper()
+		if r.err != nil || !bytes.Equal(r.output, recovered) || r.used != params.EcrecoverGas {
+			t.Fatalf("got output %x, gas %d, err %v; want the signer and %d gas", r.output, r.used, r.err, params.EcrecoverGas)
+		}
+	}
+	expectReverted := func(t *testing.T, r result) {
+		t.Helper()
+		if !errors.Is(r.err, ErrExecutionReverted) || len(r.output) != 0 || r.used != params.EcrecoverGas {
+			t.Fatalf("got output %x, gas %d, err %v; want an empty revert after %d gas", r.output, r.used, r.err, params.EcrecoverGas)
+		}
+	}
+	warm := func(statedb *state.StateDB, slot common.Hash) (bool, bool) {
+		return statedb.SlotInAccessList(xlayerTestPolicy, slot)
+	}
+
+	t.Run("switch_off_matches_stock_ecrecover_and_warms_the_switch", func(t *testing.T) {
+		stockState, stock := newEVM(t, nil, map[common.Hash]common.Hash{signerKey: one})
+		stockResult := call(stock, xlayerTestEcrecoverInput, gas)
+		expectRecovered(t, stockResult)
+		if stockState.AddressInAccessList(xlayerTestPolicy) {
+			t.Fatal("stock ecrecover warmed the policy contract")
+		}
+
+		statedb, evm := newEVM(t, bit7, map[common.Hash]common.Hash{signerKey: one})
+		policyResult := call(evm, xlayerTestEcrecoverInput, gas)
+		expectRecovered(t, policyResult)
+		if !bytes.Equal(policyResult.output, stockResult.output) || policyResult.used != stockResult.used {
+			t.Errorf("policy ecrecover %+v differs from stock %+v", policyResult, stockResult)
+		}
+		if account, slot := warm(statedb, xlayerPolicyEnabledSlot); !account || !slot {
+			t.Errorf("policy switch: account warm %v, slot warm %v", account, slot)
+		}
+		if _, slot := warm(statedb, signerKey); slot {
+			t.Error("signer slot read while the policy switch is off")
+		}
+	})
+
+	t.Run("enabled_signer_is_unchanged", func(t *testing.T) {
+		statedb, evm := newEVM(t, bit7, map[common.Hash]common.Hash{xlayerPolicyEnabledSlot: one})
+		expectRecovered(t, call(evm, xlayerTestEcrecoverInput, gas))
+		if _, slot := warm(statedb, signerKey); !slot {
+			t.Error("signer slot not warm")
+		}
+	})
+
+	t.Run("disabled_signer_reverts_and_undoes_the_warming", func(t *testing.T) {
+		// Any non-zero switch value is on for ecrecover.
+		for _, value := range []common.Hash{one, common.HexToHash("0x02")} {
+			statedb, evm := newEVM(t, bit7, map[common.Hash]common.Hash{xlayerPolicyEnabledSlot: value, signerKey: value})
+			expectReverted(t, call(evm, xlayerTestEcrecoverInput, gas))
+			if statedb.AddressInAccessList(xlayerTestPolicy) {
+				t.Errorf("switch %v: policy contract still warm after the revert", value)
+			}
+			output, remaining, err := evm.StaticCall(caller, xlayerEcrecoverAddress, xlayerTestEcrecoverInput, gas)
+			expectReverted(t, result{output, gas - remaining, err})
+		}
+	})
+
+	t.Run("transaction_scope_allowance_of_the_caller", func(t *testing.T) {
+		storage := map[common.Hash]common.Hash{xlayerPolicyEnabledSlot: one, signerKey: one}
+		statedb, evm := newEVM(t, bit7, storage)
+		statedb.SetTransientState(xlayerTestPolicy, xlayerEcrecoverTxKey(caller), one)
+		expectRecovered(t, call(evm, xlayerTestEcrecoverInput, gas))
+
+		// The allowance of another caller does not apply.
+		statedb, evm = newEVM(t, bit7, storage)
+		statedb.SetTransientState(xlayerTestPolicy, xlayerEcrecoverTxKey(other), one)
+		expectReverted(t, call(evm, xlayerTestEcrecoverInput, gas))
+	})
+
+	t.Run("delegatecall_sees_the_caller_of_the_delegating_frame", func(t *testing.T) {
+		storage := map[common.Hash]common.Hash{xlayerPolicyEnabledSlot: one, signerKey: one}
+		delegate := func(evm *EVM) result {
+			output, remaining, err := evm.DelegateCall(caller, other, xlayerEcrecoverAddress, xlayerTestEcrecoverInput, gas, new(uint256.Int))
+			return result{output, gas - remaining, err}
+		}
+		statedb, evm := newEVM(t, bit7, storage)
+		statedb.SetTransientState(xlayerTestPolicy, xlayerEcrecoverTxKey(caller), one)
+		expectRecovered(t, delegate(evm))
+
+		statedb, evm = newEVM(t, bit7, storage)
+		statedb.SetTransientState(xlayerTestPolicy, xlayerEcrecoverTxKey(other), one)
+		expectReverted(t, delegate(evm))
+	})
+
+	t.Run("failed_recovery_and_out_of_gas_read_nothing", func(t *testing.T) {
+		storage := map[common.Hash]common.Hash{xlayerPolicyEnabledSlot: one, signerKey: one}
+		statedb, evm := newEVM(t, bit7, storage)
+		if r := call(evm, make([]byte, 128), gas); r.err != nil || len(r.output) != 0 || r.used != params.EcrecoverGas {
+			t.Errorf("invalid signature: got %+v", r)
+		}
+		if r := call(evm, xlayerTestEcrecoverInput, params.EcrecoverGas-1); !errors.Is(r.err, ErrOutOfGas) || r.output != nil || r.used != params.EcrecoverGas-1 {
+			t.Errorf("out of gas: got %+v", r)
+		}
+		if statedb.AddressInAccessList(xlayerTestPolicy) {
+			t.Error("policy contract warm")
+		}
+	})
+
+	t.Run("policy_follows_a_moved_ecrecover", func(t *testing.T) {
+		_, evm := newEVM(t, bit7, map[common.Hash]common.Hash{xlayerPolicyEnabledSlot: one, signerKey: one})
+		moved := common.BytesToAddress([]byte("moved ecrecover"))
+		precompiles := maps.Clone(evm.precompiles)
+		precompiles[moved] = precompiles[xlayerEcrecoverAddress]
+		delete(precompiles, xlayerEcrecoverAddress)
+		evm.SetPrecompiles(precompiles)
+		output, remaining, err := evm.Call(caller, moved, xlayerTestEcrecoverInput, gas, new(uint256.Int))
+		expectReverted(t, result{output, gas - remaining, err})
+	})
+
+	t.Run("feature_without_policy_contract_keeps_stock_ecrecover", func(t *testing.T) {
+		var highBytesOnly common.Hash
+		highBytesOnly[0] = 0xff
+		storage := map[common.Hash]common.Hash{xlayerPolicyEnabledSlot: one, signerKey: one}
+		for _, values := range [][]common.Hash{nil, {highBytesOnly}} {
+			statedb, evm := newEVM(t, []xlayerFeatureConfig{{id: xlayerFeatureEcrecoverPolicy, values: values}}, storage)
+			if p, ok := evm.precompile(xlayerEcrecoverAddress); !ok || fmt.Sprintf("%T", p) != "*vm.ecrecover" {
+				t.Errorf("values %v: got precompile %T", values, p)
+			}
+			expectRecovered(t, call(evm, xlayerTestEcrecoverInput, gas))
+			if statedb.AddressInAccessList(xlayerTestPolicy) {
+				t.Errorf("values %v: policy contract warm", values)
+			}
+		}
+	})
 }
