@@ -334,6 +334,10 @@ func init() {
 func activePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 	// note: the order of these switch cases is important
 	switch {
+	case rules.IsXLayerConfigV2 && rules.IsOptimismJovian && rules.IsOsaka:
+		return PrecompiledContractsXLayerConfigV2Karst
+	case rules.IsXLayerConfigV2 && rules.IsOptimismJovian:
+		return PrecompiledContractsXLayerConfigV2Jovian
 	case rules.IsXLayerPQ && rules.IsOptimismJovian && rules.IsOsaka:
 		return PrecompiledContractsXLayerPQKarst
 	case rules.IsXLayerPQ && rules.IsOptimismJovian:
@@ -375,6 +379,10 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 // ActivePrecompiles returns the precompile addresses enabled with the current configuration.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
+	case rules.IsXLayerConfigV2 && rules.IsOptimismJovian && rules.IsOsaka:
+		return PrecompiledAddressesXLayerConfigV2Karst
+	case rules.IsXLayerConfigV2 && rules.IsOptimismJovian:
+		return PrecompiledAddressesXLayerConfigV2Jovian
 	case rules.IsXLayerPQ && rules.IsOptimismJovian && rules.IsOsaka:
 		return PrecompiledAddressesXLayerPQKarst
 	case rules.IsXLayerPQ && rules.IsOptimismJovian:

@@ -254,6 +254,11 @@ type stateTransition struct {
 	initialGas   uint64
 	state        vm.StateDB
 	evm          *vm.EVM
+
+	// xlayerSenderReads is the policy storage that the X Layer EOA sign
+	// policy check of preCheck read. Prepare resets the access list, so it is
+	// warmed after Prepare.
+	xlayerSenderReads vm.XLayerPolicyReads
 }
 
 // newStateTransition initialises and returns a new state transition object.
@@ -354,6 +359,13 @@ func (st *stateTransition) preCheck() error {
 		}
 		return st.gp.SubGas(st.msg.GasLimit) // gas used by deposits may not be used by other txs
 	}
+	// X Layer EOA sign policy: every non-deposit message, gasless ones too, is
+	// checked before its nonce, code and balance.
+	reads, err := st.evm.XLayerCheckSender(st.msg.From)
+	if err != nil {
+		return err
+	}
+	st.xlayerSenderReads = reads
 	if st.msg.IsGaslessTx {
 		// Gasless transactions: nonce must still be enforced (these are
 		// ordinary signed EOA txs), but the sender pays no fees. Treat the
@@ -500,6 +512,11 @@ func (st *stateTransition) preCheck() error {
 // However if any consensus issue encountered, return the error directly with
 // nil evm execution result.
 func (st *stateTransition) execute() (*ExecutionResult, error) {
+	// A block whose XLayerConfig cannot be applied executes no message, not
+	// even a deposit.
+	if err := st.evm.XLayerConfigErr(); err != nil {
+		return nil, err
+	}
 	if mint := st.msg.Mint; mint != nil {
 		mintU256, overflow := uint256.FromBig(mint)
 		if overflow {
@@ -614,7 +631,8 @@ func (st *stateTransition) innerExecute() (*ExecutionResult, error) {
 	// Execute the preparatory steps for state transition which includes:
 	// - prepare accessList(post-berlin)
 	// - reset transient storage(eip 1153)
-	st.state.Prepare(rules, msg.From, st.evm.Context.Coinbase, msg.To, vm.ActivePrecompiles(rules), msg.AccessList)
+	st.state.Prepare(rules, msg.From, st.evm.Context.Coinbase, msg.To, st.evm.ActivePrecompiles(rules), msg.AccessList)
+	st.xlayerSenderReads.Warm(st.state)
 
 	var (
 		ret   []byte
@@ -629,6 +647,11 @@ func (st *stateTransition) innerExecute() (*ExecutionResult, error) {
 
 		// Apply EIP-7702 authorizations.
 		if msg.SetCodeAuthorizations != nil {
+			// X Layer EIP-7702 authority guard: a disabled authority makes
+			// the message invalid before any authorization is applied.
+			if err := st.evm.XLayerCheckAuthorities(msg.SetCodeAuthorizations); err != nil {
+				return nil, err
+			}
 			for _, auth := range msg.SetCodeAuthorizations {
 				// Note errors are ignored, we simply skip invalid authorizations here.
 				st.applyAuthorization(&auth)

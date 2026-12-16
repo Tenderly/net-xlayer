@@ -29,11 +29,29 @@ var (
 	PrecompiledAddressesXLayerPQKarst  = precompiledAddresses(PrecompiledContractsXLayerPQKarst)
 )
 
+// PrecompiledContractsXLayerConfigV2Jovian and PrecompiledContractsXLayerConfigV2Karst
+// are the Jovian and Karst sets extended with the XLayerConfig v2 precompile
+// and the post-quantum precompiles. The EVM turns the post-quantum precompiles
+// on or off per block from the XLayerConfig records (see loadXLayerBlockConfig).
+var (
+	PrecompiledContractsXLayerConfigV2Jovian = withXLayerConfigV2(PrecompiledContractsJovian)
+	PrecompiledContractsXLayerConfigV2Karst  = withXLayerConfigV2(PrecompiledContractsKarst)
+
+	PrecompiledAddressesXLayerConfigV2Jovian = precompiledAddresses(PrecompiledContractsXLayerConfigV2Jovian)
+	PrecompiledAddressesXLayerConfigV2Karst  = precompiledAddresses(PrecompiledContractsXLayerConfigV2Karst)
+)
+
 func withXLayerPQ(base map[common.Address]PrecompiledContract) PrecompiledContracts {
 	contracts := maps.Clone(PrecompiledContracts(base))
 	contracts[XLayerConfigAddress] = &xlayerConfig{}
 	contracts[XLayerMLDSAAddress] = &xlayerMLDSA{}
 	contracts[XLayerSLHDSAAddress] = &xlayerSLHDSA{}
+	return contracts
+}
+
+func withXLayerConfigV2(base map[common.Address]PrecompiledContract) PrecompiledContracts {
+	contracts := withXLayerPQ(base)
+	contracts[XLayerConfigAddress] = &xlayerConfigV2{}
 	return contracts
 }
 
@@ -163,14 +181,22 @@ type xlayerConfig struct {
 	indirect bool
 }
 
-// xlayerConfigFor binds the call kind to the XLayerConfig precompile, which
+// xlayerConfigFor binds the call context to the XLayerConfig precompile, which
 // rejects DELEGATECALL/CALLCODE and answers mutations differently in a static
-// context. Other precompiles are returned unchanged.
-func xlayerConfigFor(p PrecompiledContract, static, indirect bool) PrecompiledContract {
-	if _, ok := p.(*xlayerConfig); !ok {
-		return p
+// context. The v2 precompile also gets the EVM and the caller, for its state
+// access and its caller check, and so does the policy ecrecover. caller is the
+// caller the precompile sees: for a DELEGATECALL, the caller of the delegating
+// frame. Other precompiles are returned unchanged.
+func xlayerConfigFor(p PrecompiledContract, evm *EVM, caller common.Address, static, indirect bool) PrecompiledContract {
+	switch p := p.(type) {
+	case *xlayerConfig:
+		return &xlayerConfig{static: static, indirect: indirect}
+	case *xlayerConfigV2:
+		return &xlayerConfigV2{evm: evm, caller: caller, static: static, indirect: indirect}
+	case *xlayerPolicyEcrecover:
+		return &xlayerPolicyEcrecover{policy: p.policy, evm: evm, caller: caller}
 	}
-	return &xlayerConfig{static: static, indirect: indirect}
+	return p
 }
 
 func (c *xlayerConfig) RequiredGas([]byte) uint64 {
