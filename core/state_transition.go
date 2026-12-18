@@ -343,6 +343,16 @@ func (st *stateTransition) buyGas() error {
 	return nil
 }
 
+// xlayerCheckSender applies the X Layer EOA sign policy to the sender of the message.
+func (st *stateTransition) xlayerCheckSender() error {
+	reads, err := st.evm.XLayerCheckSender(st.msg.From)
+	if err != nil {
+		return err
+	}
+	st.xlayerSenderReads = reads
+	return nil
+}
+
 func (st *stateTransition) preCheck() error {
 	if st.msg.IsDepositTx {
 		// No fee fields to check, no nonce to check, and no need to check if EOA (L1 already verified it for us)
@@ -357,15 +367,16 @@ func (st *stateTransition) preCheck() error {
 			}
 			return nil
 		}
-		return st.gp.SubGas(st.msg.GasLimit) // gas used by deposits may not be used by other txs
+		if err := st.gp.SubGas(st.msg.GasLimit); err != nil { // gas used by deposits may not be used by other txs
+			return err
+		}
+		// A deposit from a disabled sender is included as a failed deposit, see execute.
+		return st.xlayerCheckSender()
 	}
-	// X Layer EOA sign policy: every non-deposit message, gasless ones too, is
-	// checked before its nonce, code and balance.
-	reads, err := st.evm.XLayerCheckSender(st.msg.From)
-	if err != nil {
+	// Every other message, gasless ones too, is checked before its nonce, code and balance.
+	if err := st.xlayerCheckSender(); err != nil {
 		return err
 	}
-	st.xlayerSenderReads = reads
 	if st.msg.IsGaslessTx {
 		// Gasless transactions: nonce must still be enforced (these are
 		// ordinary signed EOA txs), but the sender pays no fees. Treat the
