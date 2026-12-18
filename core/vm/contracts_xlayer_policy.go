@@ -16,8 +16,8 @@ import (
 // Each feature takes its policy contract from the low 20 bytes of its first
 // config value, and is off when its bit is clear or that address is zero:
 //
-//   - EOA sign policy (bit 5): a non-deposit message whose sender the policy
-//     contract disables is invalid.
+//   - EOA sign policy (bit 5): a message whose sender the policy contract
+//     disables is invalid. A deposit is then included as a failed deposit.
 //   - EIP-7702 authority guard (bit 6): a set-code message with a disabled
 //     authority is invalid, whatever the outcome of that authorization.
 //   - Ecrecover policy (bit 7): ecrecover reverts when it recovers a disabled
@@ -104,8 +104,8 @@ func readXLayerEOASignDisabled(statedb StateDB, policy, account common.Address) 
 }
 
 // XLayerCheckSender applies the EOA sign policy (bit 5) to the sender of a
-// non-deposit message. It returns the policy storage it read. The caller
-// warms it with Warm once the access list of the message is prepared.
+// message. It returns the policy storage it read. The caller warms it with Warm
+// once the access list of the message is prepared.
 func (evm *EVM) XLayerCheckSender(sender common.Address) (XLayerPolicyReads, error) {
 	if evm.xlayerConfig == nil || evm.xlayerConfig.eoaSignPolicy == (common.Address{}) {
 		return XLayerPolicyReads{}, nil

@@ -48,8 +48,10 @@ const (
 	xlayerFeatureEIP7702AuthorityGuard = 6
 	xlayerFeatureEcrecoverPolicy       = 7
 
-	// xlayerMaxFeatureID is the highest feature ID a record may carry.
-	xlayerMaxFeatureID = xlayerFeatureEcrecoverPolicy
+	// xlayerMaxFeatureID is the highest feature ID a record may carry. A record may set
+	// features that have no effect here, so that they can be configured before nodes
+	// implement them.
+	xlayerMaxFeatureID = 254
 	// xlayerMaxFeatureValues is the most bytes32 values one feature may carry.
 	xlayerMaxFeatureValues = 32
 	// xlayerMaxConfigWords is the most ABI words one encoded FeatureConfig[] may take.
