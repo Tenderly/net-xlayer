@@ -379,8 +379,7 @@ func TestXLayerConfigV2ApplyUpdate(t *testing.T) {
 			{"zero_effective_block", xlayerTestRecord{}, errXLayerConfigZeroEffectiveBlock},
 			{"current_block", xlayerTestRecord{effectiveBlock: 100}, errXLayerConfigEffectiveBlockPast},
 			{"past_block", xlayerTestRecord{effectiveBlock: 99}, errXLayerConfigEffectiveBlockPast},
-			{"flag_above_max", xlayerTestRecord{flags: xlayerTestFlags(0, 8), effectiveBlock: 101}, errXLayerConfigFeatureIDOutOfRange},
-			{"config_id_above_max", xlayerTestRecord{configs: []xlayerFeatureConfig{{id: 8}}, effectiveBlock: 101}, errXLayerConfigFeatureIDOutOfRange},
+			{"config_id_above_max", xlayerTestRecord{configs: []xlayerFeatureConfig{{id: xlayerMaxFeatureID + 1}}, effectiveBlock: 101}, errXLayerConfigFeatureIDOutOfRange},
 			{"duplicate_id", xlayerTestRecord{configs: []xlayerFeatureConfig{{}, {}}, effectiveBlock: 101}, errXLayerConfigDuplicateFeatureID},
 			{"too_many_values", xlayerTestRecord{configs: []xlayerFeatureConfig{{id: 5, values: tooMany}}, effectiveBlock: 101}, errXLayerConfigTooManyFeatureValues},
 		} {
@@ -388,6 +387,12 @@ func TestXLayerConfigV2ApplyUpdate(t *testing.T) {
 			if _, err := empty.applyUpdate(xlayerTestnetChainID, block, tt.record.record()); err != tt.want {
 				t.Errorf("%s: got %v, want %v", tt.name, err, tt.want)
 			}
+		}
+		// The flag above the highest feature ID does not fit in the uint64 flags of xlayerTestRecord.
+		record := xlayerTestRecord{effectiveBlock: 101}.record()
+		record.flags.Lsh(uint256.NewInt(1), xlayerMaxFeatureID+1)
+		if _, err := new(xlayerConfigState).applyUpdate(xlayerTestnetChainID, block, record); err != errXLayerConfigFeatureIDOutOfRange {
+			t.Errorf("flag_above_max: got %v", err)
 		}
 	})
 }
@@ -473,7 +478,8 @@ func TestXLayerConfigV2Storage(t *testing.T) {
 		for id := uint64(0); id <= xlayerMaxFeatureID; id++ {
 			configs = append(configs, xlayerFeatureConfig{id: id, values: []common.Hash{common.BytesToHash(bytes.Repeat([]byte{byte(id)}, 32))}})
 		}
-		flags := uint256.NewInt(xlayerTestFlags(0, 1, 2, 3, 4, 5, 6, 7))
+		flags := new(uint256.Int).Lsh(uint256.NewInt(1), xlayerMaxFeatureID+1)
+		flags.SubUint64(flags, 1)
 		if validateXLayerFeatureFlags(flags) != nil || validateXLayerFeatureConfigs(configs) != nil {
 			t.Fatal("all current feature IDs must validate")
 		}
@@ -500,7 +506,7 @@ func TestXLayerConfigV2Storage(t *testing.T) {
 
 	t.Run("unsupported_stored_feature_flags_fail_closed", func(t *testing.T) {
 		statedb := newXLayerTestState(t)
-		statedb.SetState(XLayerConfigAddress, xlayerNewConfigSlots.flags.Bytes32(), common.HexToHash("0x100"))
+		statedb.SetState(XLayerConfigAddress, xlayerNewConfigSlots.flags.Bytes32(), common.Hash{0x80})
 		if _, err := readXLayerConfigState(statedb); err != errXLayerConfigInvalidStored {
 			t.Errorf("got %v", err)
 		}
@@ -754,7 +760,7 @@ func TestXLayerConfigV2Precompile(t *testing.T) {
 			{maxID, "feature id is out of range"},
 			{setConfig(1, []xlayerFeatureConfig{{id: 5}, {id: 5}}, 110), "duplicate feature id"},
 			{setConfig(1, []xlayerFeatureConfig{{id: 5, values: make([]common.Hash, xlayerMaxFeatureValues+1)}}, 110), "too many feature values"},
-			{setConfig(1<<(xlayerMaxFeatureID+1), nil, 110), "feature id is out of range"},
+			{xlayerSetConfigData(t, new(big.Int).Lsh(big.NewInt(1), xlayerMaxFeatureID+1), nil, 110), "feature id is out of range"},
 		} {
 			output, used, err := xlayerCall(evm, alias, tt.data, gas)
 			xlayerExpectRevert(t, output, err, tt.reason)
@@ -776,7 +782,7 @@ func TestXLayerConfigV2Precompile(t *testing.T) {
 		data := xlayerTestPack(t, "setConfig", big.NewInt(1), []xlayerTestFeatureConfig{{Id: new(big.Int).Lsh(big.NewInt(1), 64)}}, big.NewInt(0))
 		output, _, err := xlayerCall(evm, alias, data, gas)
 		xlayerExpectRevert(t, output, err, "feature id is out of range")
-		output, _, err = xlayerCall(evm, alias, setConfig(1, []xlayerFeatureConfig{{id: 8}}, 0), gas)
+		output, _, err = xlayerCall(evm, alias, setConfig(1, []xlayerFeatureConfig{{id: xlayerMaxFeatureID + 1}}, 0), gas)
 		xlayerExpectRevert(t, output, err, "effective block is zero")
 	})
 
@@ -785,12 +791,14 @@ func TestXLayerConfigV2Precompile(t *testing.T) {
 		for id := uint64(0); id <= xlayerMaxFeatureID; id++ {
 			configs = append(configs, xlayerFeatureConfig{id: id, values: []common.Hash{common.BytesToHash(bytes.Repeat([]byte{byte(id)}, 32))}})
 		}
-		flags := xlayerTestFlags(0, 1, 2, 3, 4, 5, 6, 7)
+		flags := xlayerTestFlags(0, 1, 2, 3, 4, 5, 6, 7, 8, 63) // 8 and 63 have no effect
 		statedb := newXLayerTestState(t)
 		xlayerCommitSetConfig(t, statedb, devnet, 100, flags, configs, 110)
 		evm := newXLayerTestEVM(statedb, devnet, 110)
 		output, err := staticCall(evm, getConfig)
 		xlayerExpectOutput(t, output, err, xlayerRecordOutput(t, "getConfig", xlayerTestRecord{flags: flags, configs: configs, effectiveBlock: 110}))
+		output, err = staticCall(evm, featureEnabled(big.NewInt(8)))
+		xlayerExpectOutput(t, output, err, xlayerTestOutput(t, "getFeatureEnabled", true, xlayerABIConfigs(configs)[8].ConfigValues))
 		// Bits 5 to 7 carry policy contracts, which run in this block.
 		if err := evm.XLayerConfigErr(); err != nil {
 			t.Errorf("got error %v", err)
@@ -1009,7 +1017,7 @@ func TestXLayerConfigV2Gate(t *testing.T) {
 			config.XLayerConfigV2Time = v2Time
 			statedb := newXLayerTestState(t)
 			// Unreadable records do not matter before the activation.
-			statedb.SetState(XLayerConfigAddress, xlayerNewConfigSlots.flags.Bytes32(), common.HexToHash("0x100"))
+			statedb.SetState(XLayerConfigAddress, xlayerNewConfigSlots.flags.Bytes32(), common.Hash{0x80})
 			evm := newXLayerTestEVM(statedb, config, 100)
 			if evm.xlayerConfig != nil || evm.XLayerConfigErr() != nil {
 				t.Fatalf("v2 time %v: config loaded", v2Time)

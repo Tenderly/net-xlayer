@@ -101,7 +101,7 @@ func TestXLayerConfigV2Messages(t *testing.T) {
 
 	t.Run("unreadable_config_stops_every_message", func(t *testing.T) {
 		for _, deposit := range []bool{false, true} {
-			statedb := newState(t, common.HexToHash("0x100")) // a flag above the highest feature ID
+			statedb := newState(t, common.Hash{0x80}) // a flag above the highest feature ID
 			if _, err := apply(statedb, deposit); !errors.Is(err, vm.ErrXLayerConfigUnreadable) {
 				t.Errorf("deposit=%v: got %v", deposit, err)
 			}
@@ -505,16 +505,49 @@ func TestXLayerEOASignPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("deposit_is_not_checked", func(t *testing.T) {
-		storage := map[common.Hash]common.Hash{xlayerTestEnabledSlot: xlayerTestPolicyOne, senderKey: xlayerTestPolicyOne}
-		statedb := newState(t, 0x21, storage)
+	deposit := func() *Message {
 		msg := xlayerTestMessage(sender, common.HexToAddress("0x4000000000000000000000000000000000000004"), nil)
-		msg.IsDepositTx, msg.Mint, msg.SkipNonceChecks = true, big.NewInt(1), true
-		if result, err := xlayerApplyMessage(t, statedb, msg); err != nil || result.Failed() {
-			t.Fatalf("got %v %v", result, err)
+		msg.IsDepositTx, msg.Mint, msg.SkipNonceChecks = true, big.NewInt(7), true
+		msg.Value = big.NewInt(3)
+		return msg
+	}
+
+	t.Run("deposit_from_disabled_sender_is_a_failed_deposit", func(t *testing.T) {
+		storage := map[common.Hash]common.Hash{xlayerTestEnabledSlot: xlayerTestPolicyOne, senderKey: xlayerTestPolicyOne}
+		statedb, msg := newState(t, 0x21, storage), deposit()
+		result, err := xlayerApplyMessage(t, statedb, msg)
+		if err != nil || !errors.Is(result.Err, vm.ErrXLayerEOASignDisabled) {
+			t.Fatalf("got %+v %v", result, err)
 		}
-		if statedb.AddressInAccessList(xlayerTestPolicy) {
-			t.Error("deposit read the policy contract")
+		// A failed deposit uses its gas limit, bumps the nonce and keeps the mint, but moves no value.
+		if result.UsedGas != msg.GasLimit || statedb.GetNonce(sender) != 1 {
+			t.Errorf("got gas %d nonce %d", result.UsedGas, statedb.GetNonce(sender))
+		}
+		if want := uint256.NewInt(1e18 + 7); !statedb.GetBalance(sender).Eq(want) || !statedb.GetBalance(*msg.To).IsZero() {
+			t.Errorf("got balances %v %v", statedb.GetBalance(sender), statedb.GetBalance(*msg.To))
+		}
+	})
+
+	t.Run("deposit_passes_when_sender_or_policy_is_off", func(t *testing.T) {
+		on := map[common.Hash]common.Hash{xlayerTestEnabledSlot: xlayerTestPolicyOne, senderKey: xlayerTestPolicyOne}
+		for _, tt := range []struct {
+			name    string
+			flags   uint64
+			storage map[common.Hash]common.Hash
+			warm    bool // the check read the policy contract
+		}{
+			{"feature_off", 0x01, on, false},
+			{"switch_off", 0x21, map[common.Hash]common.Hash{senderKey: xlayerTestPolicyOne}, true},
+			{"sender_not_disabled", 0x21, map[common.Hash]common.Hash{xlayerTestEnabledSlot: xlayerTestPolicyOne}, true},
+		} {
+			statedb, msg := newState(t, tt.flags, tt.storage), deposit()
+			result, err := xlayerApplyMessage(t, statedb, msg)
+			if err != nil || result.Failed() || !statedb.GetBalance(*msg.To).Eq(uint256.NewInt(3)) {
+				t.Errorf("%s: got %+v %v", tt.name, result, err)
+			}
+			if statedb.AddressInAccessList(xlayerTestPolicy) != tt.warm {
+				t.Errorf("%s: policy contract warm %v, want %v", tt.name, !tt.warm, tt.warm)
+			}
 		}
 	})
 }
